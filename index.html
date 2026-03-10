@@ -1,0 +1,1119 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PAGEs Blueprint 遷移比對工具</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #0f172a; }
+    ::-webkit-scrollbar-thumb { background: #334155; border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: #475569; }
+    body { background: #0f172a; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useRef, useMemo, useCallback, useEffect } = React;
+
+    // ─────────────────────────────────────────────
+    // CONSTANTS
+    // ─────────────────────────────────────────────
+
+    const CONTAINER_NAMES = new Set([
+      '靜態容器', '垂直捲動容器', '底部分頁容器', '分頁容器', '頁籤分頁容器',
+    ]);
+
+    // ─────────────────────────────────────────────
+    // CORE LOGIC
+    // ─────────────────────────────────────────────
+
+    function deepEqual(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+
+    // Extract the pages array from the raw JSON
+    function extractPagesArray(json) {
+      if (!json || typeof json !== 'object' || Array.isArray(json)) return null;
+      if (Array.isArray(json.pages)) return json.pages;
+      // Fallback: first top-level array value
+      const skip = new Set(['version', 'appInfo', 'theme', 'initiateTree']);
+      for (const [k, v] of Object.entries(json)) {
+        if (!skip.has(k) && Array.isArray(v)) return v;
+      }
+      return null;
+    }
+
+    // Recursively collect all non-container leaf components
+    function collectComponents(nodes) {
+      if (!Array.isArray(nodes)) return [];
+      const result = [];
+      for (const node of nodes) {
+        if (!node || typeof node !== 'object') continue;
+        if (CONTAINER_NAMES.has(node.name)) {
+          // Skip the container itself, recurse into its children
+          if (node.subComponents) result.push(...collectComponents(node.subComponents));
+        } else {
+          result.push(node);
+          // Also recurse in case a non-container has sub-components
+          if (node.subComponents) result.push(...collectComponents(node.subComponents));
+        }
+      }
+      return result;
+    }
+
+    // Compare an array parameter whose elements are identified by uuidRedirect
+    function compareArrayByUuidRedirect(oldArr, newArr, compId, paramKey) {
+      if (!Array.isArray(oldArr) || !Array.isArray(newArr)) return null;
+      const all = [...oldArr, ...newArr];
+      if (!all.length || !all.every(el => el && typeof el === 'object' && 'uuidRedirect' in el)) return null;
+
+      const oldMap = new Map(oldArr.map(el => [String(el.uuidRedirect), el]));
+      const newMap = new Map(newArr.map(el => [String(el.uuidRedirect), el]));
+      const allUuids = [...new Set([...oldMap.keys(), ...newMap.keys()])];
+
+      const subDiffs = [];
+      for (const uuid of allUuids) {
+        const oe = oldMap.get(uuid);
+        const ne = newMap.get(uuid);
+        if (!oe) {
+          // Whole element is new
+          subDiffs.push({
+            id: `arr::${compId}::${paramKey}::${uuid}`,
+            uuidRedirect: uuid, key: null,
+            status: 'New', oldVal: null, newVal: ne,
+          });
+        } else if (!ne) {
+          subDiffs.push({
+            id: `arr::${compId}::${paramKey}::${uuid}`,
+            uuidRedirect: uuid, key: null,
+            status: 'Missing', oldVal: oe, newVal: null,
+          });
+        } else {
+          // Compare sub-keys within this element
+          const allSubKeys = [...new Set([...Object.keys(oe), ...Object.keys(ne)])]
+            .filter(k => k !== 'uuidRedirect');
+          for (const sk of allSubKeys) {
+            const pInOld = sk in oe, pInNew = sk in ne;
+            if (!pInOld) {
+              subDiffs.push({ id: `arr::${compId}::${paramKey}::${uuid}::${sk}`, uuidRedirect: uuid, key: sk, status: 'New',     oldVal: null,   newVal: ne[sk] });
+            } else if (!pInNew) {
+              subDiffs.push({ id: `arr::${compId}::${paramKey}::${uuid}::${sk}`, uuidRedirect: uuid, key: sk, status: 'Missing', oldVal: oe[sk], newVal: null   });
+            } else if (!deepEqual(oe[sk], ne[sk])) {
+              subDiffs.push({ id: `arr::${compId}::${paramKey}::${uuid}::${sk}`, uuidRedirect: uuid, key: sk, status: 'Changed', oldVal: oe[sk], newVal: ne[sk] });
+            }
+          }
+        }
+      }
+      return subDiffs.length > 0 ? subDiffs : null;
+    }
+
+    // Compare parameters of two components
+    function compareParameters(oldParams, newParams, compId) {
+      const op = oldParams || {}, np = newParams || {};
+      const allKeys = [...new Set([...Object.keys(op), ...Object.keys(np)])];
+      const diffs = [];
+      for (const key of allKeys) {
+        const inOld = key in op, inNew = key in np;
+        if (!inOld) {
+          diffs.push({ id: `param::${compId}::${key}`, key, status: 'New',     oldVal: null,    newVal: np[key], subDiffs: [] });
+        } else if (!inNew) {
+          diffs.push({ id: `param::${compId}::${key}`, key, status: 'Missing', oldVal: op[key], newVal: null,    subDiffs: [] });
+        } else if (!deepEqual(op[key], np[key])) {
+          const subDiffs = compareArrayByUuidRedirect(op[key], np[key], compId, key) ?? [];
+          diffs.push({ id: `param::${compId}::${key}`, key, status: 'Changed', oldVal: op[key], newVal: np[key], subDiffs });
+        }
+      }
+      return diffs;
+    }
+
+    // Main diff entry point: takes two pages arrays
+    function computeDiffs(oldPages, newPages) {
+      const oldComps = collectComponents(oldPages);
+      const newComps = collectComponents(newPages);
+
+      // Build maps allowing duplicate eventIds (store as ordered arrays)
+      const buildMap = (comps) => {
+        const m = new Map();
+        for (const c of comps) {
+          if (!m.has(c.eventId)) m.set(c.eventId, []);
+          m.get(c.eventId).push(c);
+        }
+        return m;
+      };
+
+      const oldMap = buildMap(oldComps);
+      const newMap = buildMap(newComps);
+      const allIds = [...new Set([...oldMap.keys(), ...newMap.keys()])];
+
+      const groups = [];
+      for (const eventId of allIds) {
+        const oldList = oldMap.get(eventId) || [];
+        const newList = newMap.get(eventId) || [];
+        const maxLen = Math.max(oldList.length, newList.length);
+
+        for (let i = 0; i < maxLen; i++) {
+          const oc = oldList[i];
+          const nc = newList[i];
+          const uid = maxLen > 1 ? `${eventId}__${i}` : eventId;
+
+          if (!oc) {
+            groups.push({ id: `comp::${uid}`, componentName: nc.name, eventId, status: 'New',     oldComp: null, newComp: nc,   paramDiffs: [] });
+          } else if (!nc) {
+            groups.push({ id: `comp::${uid}`, componentName: oc.name, eventId, status: 'Missing', oldComp: oc,   newComp: null, paramDiffs: [] });
+          } else {
+            const paramDiffs = compareParameters(oc.parameters, nc.parameters, uid);
+            if (paramDiffs.length > 0) {
+              groups.push({ id: `comp::${uid}`, componentName: nc.name, eventId, status: 'Changed', oldComp: oc, newComp: nc, paramDiffs });
+            }
+          }
+        }
+      }
+      // Deduplicate by componentName, keeping first occurrence
+      const seenNames = new Set();
+      return groups.filter(g => {
+        if (seenNames.has(g.componentName)) return false;
+        seenNames.add(g.componentName);
+        return true;
+      });
+    }
+
+    // Collect all IDs that need a decision (for progress tracking)
+    function getAllDecisionIds(diffs) {
+      const ids = [];
+      for (const g of diffs) {
+        if (g.status !== 'Changed') {
+          ids.push(g.id);
+        } else {
+          for (const pd of g.paramDiffs) {
+            if (pd.subDiffs.length === 0) ids.push(pd.id);
+            else pd.subDiffs.forEach(sd => ids.push(sd.id));
+          }
+        }
+      }
+      return ids;
+    }
+
+    // Generate migration text for "yes" decisions
+    // Format a single key-value pair as a JSON property line (with 4-space indent)
+    function formatKVLine(key, value) {
+      const IND = '    ';
+      const json = JSON.stringify(value, null, 2);
+      const lines = json.split('\n');
+      if (lines.length === 1) return `${IND}"${key}": ${json},`;
+      const rest = lines.slice(1).map(l => IND + l).join('\n');
+      return `${IND}"${key}": ${lines[0]}\n${rest},`;
+    }
+
+    function generateMigrationText(diffs, decisions, notes, compNotes) {
+      const n = notes || {};
+      const cn = compNotes || {};
+      const blocks = [];
+
+      for (const g of diffs) {
+        const compName = g.componentName;
+        const inlineCompNote = n[g.id];
+        const blockCompNote = cn[g.id];
+
+        // ── Whole component removed ──
+        if (g.status === 'Missing') {
+          if (decisions[g.id] !== 'yes') continue;
+          let text = `元件: ${compName}\n\nmigrate項目: 刪除此元件`;
+          if (inlineCompNote) text += `  //${inlineCompNote}`;
+          if (blockCompNote) text += `\n\n備註：\n${blockCompNote}`;
+          blocks.push(text);
+          continue;
+        }
+
+        // ── Whole component added ──
+        if (g.status === 'New') {
+          if (decisions[g.id] !== 'yes') continue;
+          const params = g.newComp?.parameters || {};
+          const added = Object.entries(params).map(([k, v]) => formatKVLine(k, v));
+          let text = `元件: ${compName}\n\nmigrate項目:\n`;
+          if (inlineCompNote) text += `// ${inlineCompNote}\n`;
+          if (added.length) text += `\n新增-\n${added.join('\n')}`;
+          if (blockCompNote) text += `\n\n備註：\n${blockCompNote}`;
+          blocks.push(text);
+          continue;
+        }
+
+        // ── Changed component: collect per-param decisions ──
+        const deleted  = [];   // key names
+        const added    = [];   // formatted "key": value lines
+        const modified = [];   // formatted "key": newVal lines + old comment
+
+        for (const pd of g.paramDiffs) {
+          const pdNote = n[pd.id];
+          // Simple param (no array sub-diffs)
+          if (pd.subDiffs.length === 0) {
+            if (decisions[pd.id] !== 'yes') continue;
+            if (pd.status === 'Missing') {
+              const line = `    "${pd.key}"`;
+              deleted.push(pdNote ? `${line}  //${pdNote}` : line);
+            } else if (pd.status === 'New') {
+              const line = formatKVLine(pd.key, pd.newVal);
+              added.push(pdNote ? `${line}  //${pdNote}` : line);
+            } else {
+              // Changed
+              const newLine = formatKVLine(pd.key, pd.newVal);
+              const oldInline = JSON.stringify(pd.oldVal);
+              const changeLine = `${newLine}  // 原: ${oldInline}`;
+              modified.push(pdNote ? `${changeLine}  //${pdNote}` : changeLine);
+            }
+          } else {
+            // Array param with sub-diffs — aggregate selected sub-diffs
+            const selSubs = pd.subDiffs.filter(sd => decisions[sd.id] === 'yes');
+            if (selSubs.length === 0) continue;
+
+            const newLine = formatKVLine(pd.key, pd.newVal);
+            modified.push(newLine);
+          }
+        }
+
+        if (!deleted.length && !added.length && !modified.length) continue;
+
+        let text = `元件: ${compName}\n\nmigrate項目:\n`;
+        if (deleted.length)  text += `\n刪除-\n${deleted.join('\n')}`;
+        if (added.length)    text += `\n\n新增-\n${added.join('\n')}`;
+        if (modified.length) text += `\n\n修改-\n${modified.join('\n')}`;
+        if (blockCompNote)   text += `\n\n備註：\n${blockCompNote}`;
+        blocks.push(text);
+      }
+
+      return blocks.join('\n\n\n');
+    }
+
+    // Load blueprint ZIP and extract pages array
+    async function loadBlueprintFromZip(file) {
+      const zip = await JSZip.loadAsync(file);
+      let found = null;
+      zip.forEach((path, entry) => {
+        if (!entry.dir && path.toLowerCase().endsWith('blueprint.json') && !found) found = entry;
+      });
+      if (!found) {
+        zip.forEach((path, entry) => {
+          if (!entry.dir && path.toLowerCase().endsWith('.json') && !found) found = entry;
+        });
+      }
+      if (!found) throw new Error('ZIP 內找不到 blueprint.json 或任何 JSON 檔案');
+
+      let text;
+      try { text = await found.async('string'); }
+      catch (e) { throw new Error('無法讀取檔案內容'); }
+
+      let json;
+      try { json = JSON.parse(text); }
+      catch (e) { throw new Error(`JSON 解析失敗：${e.message}`); }
+
+      const pages = extractPagesArray(json);
+      if (!pages) throw new Error('找不到 pages 陣列，請確認 JSON 格式');
+
+      const componentCount = collectComponents(pages).length;
+      return { filePath: found.name, json: pages, componentCount };
+    }
+
+    function formatVal(v) {
+      if (v === null || v === undefined) return null;
+      if (typeof v === 'object') return JSON.stringify(v, null, 2);
+      return String(v);
+    }
+
+    // ─────────────────────────────────────────────
+    // DESIGN TOKENS
+    // ─────────────────────────────────────────────
+
+    const STATUS = {
+      New:     { dot: 'bg-emerald-400', badge: 'bg-emerald-400/10 border-emerald-400/40 text-emerald-400', cardBorder: 'border-emerald-800/30', labelZh: '新增', labelEn: 'New'     },
+      Missing: { dot: 'bg-red-400',     badge: 'bg-red-400/10     border-red-400/40     text-red-400',     cardBorder: 'border-red-800/30',     labelZh: '缺失', labelEn: 'Missing' },
+      Changed: { dot: 'bg-amber-400',   badge: 'bg-amber-400/10   border-amber-400/40   text-amber-400',   cardBorder: 'border-amber-800/20',   labelZh: '變更', labelEn: 'Changed' },
+    };
+
+    // ─────────────────────────────────────────────
+    // UI PRIMITIVES
+    // ─────────────────────────────────────────────
+
+    function StatusBadge({ status }) {
+      const s = STATUS[status];
+      return (
+        <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold border shrink-0 ${s.badge}`}>
+          <span className={`w-1.5 h-1.5 rounded-full ${s.dot}`} />
+          {s.labelZh} · {s.labelEn}
+        </span>
+      );
+    }
+
+    function DecisionButtons({ decision, onDecide }) {
+      const btns = [
+        { key: 'yes',  label: '✓  是',  active: 'bg-emerald-600 border-emerald-500 text-white shadow-md shadow-emerald-900/60', inactive: 'bg-slate-800/80 border-slate-600 text-slate-400 hover:border-emerald-500/60 hover:text-emerald-400' },
+        { key: 'no',   label: '✗  否',  active: 'bg-red-700 border-red-500 text-white shadow-md shadow-red-900/60',             inactive: 'bg-slate-800/80 border-slate-600 text-slate-400 hover:border-red-500/60 hover:text-red-400' },
+      ];
+      return (
+        <div className="flex gap-1.5 shrink-0">
+          {btns.map(btn => (
+            <button
+              key={btn.key}
+              onClick={() => onDecide(decision === btn.key ? null : btn.key)}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-all duration-150 ${decision === btn.key ? btn.active : btn.inactive}`}
+            >
+              {btn.label}
+            </button>
+          ))}
+        </div>
+      );
+    }
+
+    function GoogleDocsModal({ text, onClose }) {
+      const textareaRef = useRef(null);
+      const [copied, setCopied] = useState(false);
+
+      useEffect(() => {
+        if (textareaRef.current) {
+          textareaRef.current.select();
+          try { document.execCommand('copy'); setCopied(true); } catch (e) {}
+        }
+      }, []);
+
+      const handleCopyAll = () => {
+        if (textareaRef.current) {
+          textareaRef.current.select();
+          document.execCommand('copy');
+          setCopied(true);
+          setTimeout(() => setCopied(false), 2000);
+        }
+      };
+
+      const handleOpenDocs = () => window.open('https://docs.new', '_blank');
+
+      return (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
+          onClick={e => e.target === e.currentTarget && onClose()}
+        >
+          <div className="bg-slate-800 border border-slate-600 rounded-2xl p-6 w-full max-w-2xl mx-4 shadow-2xl flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-slate-100 font-semibold text-sm">匯出到 Google Docs</h3>
+              <button onClick={onClose} className="text-slate-500 hover:text-slate-300 text-lg leading-none ml-4 transition-colors">✕</button>
+            </div>
+            <p className="text-xs text-slate-400 -mt-2">
+              內容已自動全選，直接按 <kbd className="px-1.5 py-0.5 rounded bg-slate-700 border border-slate-600 text-slate-300 font-mono text-[11px]">Ctrl+C</kbd> 複製，再點「開啟 Google Docs」後 <kbd className="px-1.5 py-0.5 rounded bg-slate-700 border border-slate-600 text-slate-300 font-mono text-[11px]">Ctrl+V</kbd> 貼上。
+            </p>
+            <textarea
+              ref={textareaRef}
+              value={text}
+              readOnly
+              rows={10}
+              className="w-full bg-slate-900 border border-slate-600 text-slate-200 rounded-xl px-4 py-3 text-xs font-mono focus:outline-none focus:border-blue-400 resize-y leading-relaxed"
+              onClick={() => textareaRef.current?.select()}
+            />
+            <div className="flex gap-2 justify-end">
+              <button onClick={onClose} className="px-4 py-2 text-xs bg-slate-700 border border-slate-600 text-slate-300 rounded-lg hover:bg-slate-600 font-medium transition-colors">關閉</button>
+              <button
+                onClick={handleCopyAll}
+                className={`px-4 py-2 text-xs font-semibold rounded-lg border transition-all duration-200 ${
+                  copied ? 'bg-emerald-600 border-emerald-500 text-white' : 'bg-slate-700 border-slate-600 text-slate-200 hover:bg-slate-600'
+                }`}
+              >
+                {copied ? '✓ 已複製！' : '複製全部'}
+              </button>
+              <button
+                onClick={handleOpenDocs}
+                className="px-4 py-2 text-xs bg-blue-600 border border-blue-500 text-white rounded-lg hover:bg-blue-500 font-semibold transition-colors flex items-center gap-2"
+              >
+                <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"/></svg>
+                開啟 Google Docs
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    function NoteModal({ groupId, compName, note, onSave, onClose }) {
+      const [draft, setDraft] = useState(note || '');
+
+      const handleSave = () => { onSave(groupId, draft); onClose(); };
+      const handleClear = () => { onSave(groupId, ''); onClose(); };
+
+      return (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
+          onClick={e => e.target === e.currentTarget && onClose()}
+        >
+          <div className="bg-slate-800 border border-slate-600 rounded-2xl p-6 w-full max-w-md mx-4 shadow-2xl">
+            <div className="flex items-start justify-between mb-1">
+              <h3 className="text-slate-100 font-semibold text-sm">備註</h3>
+              <button onClick={onClose} className="text-slate-500 hover:text-slate-300 text-lg leading-none ml-4 transition-colors">✕</button>
+            </div>
+            <p className="text-xs text-slate-500 mb-1 font-mono truncate">{compName}</p>
+            <p className="text-xs text-slate-600 mb-3">此備註將顯示在匯出文字的最下方，支援換行。</p>
+            <textarea
+              value={draft}
+              onChange={e => setDraft(e.target.value)}
+              placeholder="輸入備註內容..."
+              rows={5}
+              autoFocus
+              className="w-full bg-slate-900 border border-slate-600 text-slate-200 rounded-xl px-4 py-3 text-sm font-mono focus:outline-none focus:border-blue-400 resize-y leading-relaxed"
+            />
+            <div className="flex gap-2 mt-4 justify-end">
+              <button onClick={onClose} className="px-4 py-2 text-xs bg-slate-700 border border-slate-600 text-slate-300 rounded-lg hover:bg-slate-600 font-medium transition-colors">取消</button>
+              {note && <button onClick={handleClear} className="px-4 py-2 text-xs bg-red-900/40 border border-red-700/40 text-red-400 rounded-lg hover:bg-red-900/60 font-medium transition-colors">清除備註</button>}
+              <button onClick={handleSave} className="px-4 py-2 text-xs bg-blue-600 border border-blue-500 text-white rounded-lg hover:bg-blue-500 font-semibold transition-colors">儲存備註</button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    function NoteButton({ id, note, onSetNote }) {
+      const [editing, setEditing] = useState(false);
+      const [draft, setDraft] = useState('');
+
+      const handleOpen = () => { setDraft(note || ''); setEditing(true); };
+      const handleSave = () => { onSetNote(id, draft.trim()); setEditing(false); };
+      const handleCancel = () => setEditing(false);
+
+      if (editing) {
+        return (
+          <div className="flex items-center gap-1 shrink-0">
+            <input
+              type="text"
+              value={draft}
+              onChange={e => setDraft(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter') handleSave(); if (e.key === 'Escape') handleCancel(); }}
+              placeholder="備註..."
+              autoFocus
+              className="px-2 py-1.5 text-xs bg-slate-800 border border-slate-500 text-slate-200 rounded-lg focus:outline-none focus:border-blue-400 w-28"
+            />
+            <button onClick={handleSave} className="px-2 py-1.5 text-xs bg-blue-600 border border-blue-500 text-white rounded-lg hover:bg-blue-500 font-semibold">✓</button>
+            <button onClick={handleCancel} className="px-2 py-1.5 text-xs bg-slate-700 border border-slate-600 text-slate-400 rounded-lg hover:bg-slate-600">✗</button>
+          </div>
+        );
+      }
+
+      return (
+        <button
+          onClick={handleOpen}
+          title={note || '設定備註'}
+          className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-all duration-150 shrink-0 ${
+            note
+              ? 'bg-yellow-900/30 border-yellow-700/50 text-yellow-400 hover:bg-yellow-900/50'
+              : 'bg-slate-800/80 border-slate-600 text-slate-500 hover:border-slate-400 hover:text-slate-300'
+          }`}
+        >
+          ✎ 備註
+        </button>
+      );
+    }
+
+    // side: "old" | "new"
+    function ValuePanel({ value, side }) {
+      const missing = value === null || value === undefined;
+      const isOld = side === 'old';
+      const borderCls = isOld ? 'border-red-900/40 bg-red-950/20'         : 'border-emerald-900/40 bg-emerald-950/20';
+      const labelCls  = isOld ? 'text-red-400/60'                         : 'text-emerald-400/60';
+      const sideLabel = isOld ? '舊版本 Old'                              : '新版本 New';
+
+      const str = missing ? null : formatVal(value);
+      const truncated = str && str.length > 400;
+      const display = truncated ? str.slice(0, 400) + '\n…(截斷)' : str;
+
+      return (
+        <div className={`flex-1 min-w-0 rounded-lg border p-2.5 ${missing ? 'border-slate-700/40 bg-slate-800/30' : borderCls}`}>
+          <div className={`text-[10px] font-mono tracking-wide mb-1.5 ${missing ? 'text-slate-600' : labelCls}`}>
+            {sideLabel}
+          </div>
+          {missing
+            ? <span className="text-slate-600 text-xs italic">（此版本無此項目）</span>
+            : <pre className="text-xs text-slate-300 font-mono whitespace-pre-wrap break-all leading-relaxed overflow-auto max-h-36">{display}</pre>
+          }
+        </div>
+      );
+    }
+
+    // ─────────────────────────────────────────────
+    // UPLOAD ZONE
+    // ─────────────────────────────────────────────
+
+    function UploadZone({ side, file, loading, error, onFile }) {
+      const inputRef = useRef(null);
+      const [drag, setDrag] = useState(false);
+      const isOld = side === 'old';
+
+      const ringColor  = isOld ? 'border-red-500/50 bg-red-500/5'         : 'border-emerald-500/50 bg-emerald-500/5';
+      const accentText = isOld ? 'text-red-300'                           : 'text-emerald-300';
+      const accentBg   = isOld ? 'bg-red-500/20'                          : 'bg-emerald-500/20';
+      const countColor = isOld ? 'text-red-400'                           : 'text-emerald-400';
+
+      const handleDrop = (e) => {
+        e.preventDefault(); setDrag(false);
+        const f = e.dataTransfer.files[0];
+        if (f) onFile(f);
+      };
+
+      return (
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center gap-2 mb-1">
+            <span className={`px-2 py-0.5 rounded text-xs font-black ${accentBg} ${accentText}`}>
+              {isOld ? 'OLD' : 'NEW'}
+            </span>
+            <span className="text-sm font-semibold text-slate-200">
+              {isOld ? '舊版本' : '新版本'}
+            </span>
+            {file && <span className="text-xs text-slate-500 truncate ml-1">— {file.zipName}</span>}
+          </div>
+
+          <div
+            className={`relative border-2 border-dashed rounded-xl p-7 text-center cursor-pointer transition-all duration-150 select-none ${
+              drag ? 'border-blue-400/80 bg-blue-400/10' : file ? ringColor : 'border-slate-600/60 bg-slate-800/40 hover:border-slate-500 hover:bg-slate-800/60'
+            }`}
+            onClick={() => inputRef.current?.click()}
+            onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
+            onDragLeave={() => setDrag(false)}
+            onDrop={handleDrop}
+          >
+            <input
+              ref={inputRef}
+              type="file"
+              accept=".zip"
+              className="hidden"
+              onChange={(e) => { if (e.target.files[0]) onFile(e.target.files[0]); e.target.value = ''; }}
+            />
+            {loading ? (
+              <div className="flex flex-col items-center gap-2 text-slate-400 text-sm">
+                <svg className="animate-spin w-7 h-7 text-blue-400" fill="none" viewBox="0 0 24 24">
+                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"/>
+                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8z"/>
+                </svg>
+                解壓縮中…
+              </div>
+            ) : file ? (
+              <div className="flex flex-col items-center gap-1">
+                <span className="text-3xl">📋</span>
+                <span className="text-sm font-medium text-slate-200 mt-1">{file.zipName}</span>
+                <span className="text-xs text-slate-500">{file.filePath}</span>
+                <span className={`text-xs mt-1 font-semibold ${countColor}`}>{file.componentCount} 個元件</span>
+                <span className="text-[10px] text-slate-600 mt-1">點擊重新上傳</span>
+              </div>
+            ) : (
+              <div className="flex flex-col items-center gap-1 text-slate-500">
+                <span className="text-4xl mb-1 opacity-40">📦</span>
+                <span className="text-sm">拖曳或點擊上傳 ZIP 檔</span>
+                <span className="text-xs mt-0.5 text-slate-600">自動尋找 blueprint.json</span>
+              </div>
+            )}
+          </div>
+
+          {error && (
+            <div className="flex items-start gap-2 text-xs text-red-400 bg-red-900/20 border border-red-800/40 rounded-lg px-3 py-2">
+              <span className="shrink-0">⚠</span><span>{error}</span>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ─────────────────────────────────────────────
+    // DIFF DISPLAY COMPONENTS
+    // ─────────────────────────────────────────────
+
+    // A sub-diff row inside an array parameter (e.g. showPages[uuid].conditionType)
+    function SubDiffRow({ sd, decision, onDecide, note, onSetNote }) {
+      const rowLabel = sd.key
+        ? <><span className="text-slate-500">[{sd.uuidRedirect}]</span><span className="text-slate-400">.</span><span className="text-slate-200">{sd.key}</span></>
+        : <span className="text-slate-500">[{sd.uuidRedirect}]（整筆元素）</span>;
+
+      return (
+        <div className="py-2.5 pl-5 border-l-2 border-slate-700/40">
+          <div className="flex items-center gap-2 mb-2 min-w-0">
+            <StatusBadge status={sd.status} />
+            <span className="font-mono text-xs truncate min-w-0 flex-1">{rowLabel}</span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <NoteButton id={sd.id} note={note} onSetNote={onSetNote} />
+              <DecisionButtons decision={decision} onDecide={onDecide} />
+            </div>
+          </div>
+          <div className="flex gap-2">
+            <ValuePanel value={sd.oldVal} side="old" />
+            <ValuePanel value={sd.newVal} side="new" />
+          </div>
+          {note && <div className="text-[10px] text-yellow-400/70 mt-1.5 font-mono">// {note}</div>}
+        </div>
+      );
+    }
+
+    // A parameter diff row (may contain sub-diffs for array params)
+    function ParamDiffRow({ pd, decisions, onDecide, notes, onSetNote }) {
+      const [open, setOpen] = useState(true);
+      const hasSubDiffs = pd.subDiffs && pd.subDiffs.length > 0;
+      const pdNote = notes ? notes[pd.id] : undefined;
+
+      return (
+        <div className="px-4 py-3 bg-slate-900/30 border-b border-slate-700/20 last:border-0">
+          {/* Param header */}
+          <div className="flex items-center gap-2 mb-2 min-w-0">
+            <StatusBadge status={pd.status} />
+            <span className="font-mono text-xs font-bold text-slate-100 truncate min-w-0 flex-1">{pd.key}</span>
+            {hasSubDiffs && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span className="text-xs text-slate-500">{pd.subDiffs.length} 個子差異</span>
+                <button
+                  onClick={() => setOpen(o => !o)}
+                  className="ml-1 text-xs text-slate-500 hover:text-slate-300 transition-colors"
+                >
+                  {open ? '▲' : '▼'}
+                </button>
+              </div>
+            )}
+            {!hasSubDiffs && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <NoteButton id={pd.id} note={pdNote} onSetNote={onSetNote} />
+                <DecisionButtons decision={decisions[pd.id]} onDecide={(d) => onDecide(pd.id, d)} />
+              </div>
+            )}
+          </div>
+
+          {/* Simple value (no sub-diffs) */}
+          {!hasSubDiffs && (
+            <>
+              {pdNote && <div className="text-[10px] text-yellow-400/70 mb-1.5 font-mono">// {pdNote}</div>}
+              <div className="flex gap-2">
+                <ValuePanel value={pd.oldVal} side="old" />
+                <ValuePanel value={pd.newVal} side="new" />
+              </div>
+            </>
+          )}
+
+          {/* Array sub-diffs */}
+          {hasSubDiffs && open && (
+            <div className="space-y-2 mt-1">
+              {pd.subDiffs.map(sd => (
+                <SubDiffRow
+                  key={sd.id}
+                  sd={sd}
+                  decision={decisions[sd.id]}
+                  onDecide={(d) => onDecide(sd.id, d)}
+                  note={notes ? notes[sd.id] : undefined}
+                  onSetNote={onSetNote}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // A component-level diff card
+    function DiffGroupCard({ group, decisions, onDecide, onDecideAll, notes, onSetNote, compNote, onOpenNoteModal }) {
+      const [open, setOpen] = useState(true);
+      const isChanged = group.status === 'Changed';
+
+      const allIds = !isChanged
+        ? [group.id]
+        : group.paramDiffs.flatMap(pd => pd.subDiffs.length > 0 ? pd.subDiffs.map(sd => sd.id) : [pd.id]);
+      const decidedCount = allIds.filter(id => decisions[id]).length;
+      const yesCount     = allIds.filter(id => decisions[id] === 'yes').length;
+      const allYes       = allIds.length > 0 && allIds.every(id => decisions[id] === 'yes');
+
+      return (
+        <div className={`border rounded-xl overflow-hidden bg-slate-800/20 ${STATUS[group.status].cardBorder}`}>
+          {/* Header */}
+          <div
+            className={`flex items-center gap-3 px-4 py-3 ${isChanged ? 'cursor-pointer hover:bg-slate-800/40' : ''} transition-colors`}
+            onClick={() => isChanged && setOpen(o => !o)}
+          >
+            <StatusBadge status={group.status} />
+            <div className="flex-1 min-w-0">
+              <span className="font-mono text-sm font-bold text-slate-100">{group.componentName}</span>
+            </div>
+            {!isChanged && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => onOpenNoteModal(group.id)}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded-lg border transition-all duration-150 ${
+                    compNote
+                      ? 'bg-yellow-900/30 border-yellow-700/50 text-yellow-400 hover:bg-yellow-900/50'
+                      : 'bg-slate-800/80 border-slate-600 text-slate-500 hover:border-slate-400 hover:text-slate-300'
+                  }`}
+                >
+                  ✎ 備註
+                </button>
+                <NoteButton id={group.id} note={notes ? notes[group.id] : undefined} onSetNote={onSetNote} />
+                <DecisionButtons decision={decisions[group.id]} onDecide={(d) => onDecide(group.id, d)} />
+              </div>
+            )}
+            {isChanged && (
+              <div className="flex items-center gap-3 text-xs text-slate-500 shrink-0" onClick={e => e.stopPropagation()}>
+                <span>{decidedCount}/{allIds.length} 已決策</span>
+                {yesCount > 0 && <span className="text-emerald-400 font-semibold">{yesCount} 選是</span>}
+                <button
+                  onClick={() => onOpenNoteModal(group.id)}
+                  className={`px-2.5 py-1 rounded-lg border text-xs font-semibold transition-all duration-150 ${
+                    compNote
+                      ? 'bg-yellow-900/30 border-yellow-700/50 text-yellow-400 hover:bg-yellow-900/50'
+                      : 'bg-slate-800 border-slate-600 text-slate-400 hover:border-slate-500 hover:text-slate-300'
+                  }`}
+                >
+                  ✎ 備註
+                </button>
+                <button
+                  onClick={() => onDecideAll(allIds)}
+                  className={`px-2.5 py-1 rounded-lg border text-xs font-semibold transition-all duration-150 ${
+                    allYes
+                      ? 'bg-emerald-600 border-emerald-500 text-white'
+                      : 'bg-slate-800 border-slate-600 text-slate-300 hover:border-emerald-500/60 hover:text-emerald-400'
+                  }`}
+                >
+                  ✓ 全選是
+                </button>
+                <span className={`transition-transform duration-200 ${open ? 'rotate-180' : 'rotate-0'}`}>▾</span>
+              </div>
+            )}
+          </div>
+
+          {/* New / Missing: show the component parameters */}
+          {!isChanged && (
+            <div className="px-4 pb-3 flex flex-col gap-2">
+              {(notes && notes[group.id]) && (
+                <div className="text-[10px] text-yellow-400/70 font-mono">// {notes[group.id]}</div>
+              )}
+              <div className="flex gap-2">
+                <ValuePanel value={group.oldComp?.parameters ?? null} side="old" />
+                <ValuePanel value={group.newComp?.parameters ?? null} side="new" />
+              </div>
+              {compNote && (
+                <div className="bg-yellow-900/10 border border-yellow-700/20 rounded-lg px-3 py-2 mt-1">
+                  <div className="text-[10px] text-yellow-500/60 uppercase tracking-widest mb-1">備註</div>
+                  <pre className="text-xs text-yellow-400/80 font-mono whitespace-pre-wrap leading-relaxed">{compNote}</pre>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Changed: list of param diffs */}
+          {isChanged && open && (
+            <div>
+              {group.paramDiffs.map(pd => (
+                <ParamDiffRow key={pd.id} pd={pd} decisions={decisions} onDecide={onDecide} notes={notes} onSetNote={onSetNote} />
+              ))}
+              {compNote && (
+                <div className="px-4 py-3 border-t border-slate-700/20 bg-slate-900/20">
+                  <div className="text-[10px] text-yellow-500/60 uppercase tracking-widest mb-1.5">備註</div>
+                  <pre className="text-xs text-yellow-400/80 font-mono whitespace-pre-wrap leading-relaxed">{compNote}</pre>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ─────────────────────────────────────────────
+    // MAIN APP
+    // ─────────────────────────────────────────────
+
+    function App() {
+      const [fileOld, setFileOld] = useState(null);
+      const [fileNew, setFileNew] = useState(null);
+      const [loadingOld, setLoadingOld] = useState(false);
+      const [loadingNew, setLoadingNew] = useState(false);
+      const [errorOld, setErrorOld] = useState('');
+      const [errorNew, setErrorNew] = useState('');
+      const [diffs, setDiffs]         = useState(null);
+      const [decisions, setDecisions] = useState({});
+      const [notes, setNotes]         = useState({});
+      const [compNotes, setCompNotes] = useState({});
+      const [noteModal, setNoteModal] = useState(null);
+      const [copied, setCopied]         = useState(false);
+      const [showGDocsModal, setShowGDocsModal] = useState(false);
+      const [filterStatus,   setFilterStatus]   = useState('all');
+      const [filterDecision, setFilterDecision] = useState('all');
+
+      const handleFile = useCallback(async (side, file) => {
+        const setLoading = side === 'old' ? setLoadingOld : setLoadingNew;
+        const setError   = side === 'old' ? setErrorOld   : setErrorNew;
+        const setFile    = side === 'old' ? setFileOld    : setFileNew;
+        setLoading(true); setError('');
+        try {
+          const result = await loadBlueprintFromZip(file);
+          setFile({ zipName: file.name, ...result });
+          setDiffs(null); setDecisions({});
+        } catch (e) {
+          setError(e.message);
+        } finally {
+          setLoading(false);
+        }
+      }, []);
+
+      const handleCompare = useCallback(() => {
+        if (!fileOld || !fileNew) return;
+        setDiffs(computeDiffs(fileOld.json, fileNew.json));
+        setDecisions({});
+        setNotes({});
+        setCompNotes({});
+        setNoteModal(null);
+        setFilterStatus('all'); setFilterDecision('all');
+      }, [fileOld, fileNew]);
+
+      const handleDecide = useCallback((id, decision) => {
+        setDecisions(prev => {
+          if (decision === null) { const n = { ...prev }; delete n[id]; return n; }
+          return { ...prev, [id]: decision };
+        });
+      }, []);
+
+      const handleDecideAll = useCallback((ids) => {
+        setDecisions(prev => {
+          const next = { ...prev };
+          ids.forEach(id => { next[id] = 'yes'; });
+          return next;
+        });
+      }, []);
+
+      const handleSetNote = useCallback((id, note) => {
+        setNotes(prev => {
+          if (!note) { const n = { ...prev }; delete n[id]; return n; }
+          return { ...prev, [id]: note };
+        });
+      }, []);
+
+      const handleSetCompNote = useCallback((id, note) => {
+        setCompNotes(prev => {
+          if (!note) { const n = { ...prev }; delete n[id]; return n; }
+          return { ...prev, [id]: note };
+        });
+      }, []);
+
+      const handleOpenNoteModal = useCallback((groupId) => {
+        const group = diffs?.find(g => g.id === groupId);
+        if (group) setNoteModal({ groupId, compName: group.componentName });
+      }, [diffs]);
+
+      const allItemIds = useMemo(() => diffs ? getAllDecisionIds(diffs) : [], [diffs]);
+      const totalItems   = allItemIds.length;
+      const decidedItems = allItemIds.filter(id => decisions[id]).length;
+      const progressPct  = totalItems > 0 ? Math.round((decidedItems / totalItems) * 100) : 0;
+
+      const statusCounts = useMemo(() => {
+        if (!diffs) return {};
+        return diffs.reduce((acc, g) => { acc[g.status] = (acc[g.status] || 0) + 1; return acc; }, {});
+      }, [diffs]);
+
+      const filteredDiffs = useMemo(() => {
+        if (!diffs) return [];
+        return diffs.filter(group => {
+          if (filterStatus !== 'all' && group.status !== filterStatus) return false;
+          if (filterDecision !== 'all') {
+            const ids = group.status !== 'Changed'
+              ? [group.id]
+              : group.paramDiffs.flatMap(pd => pd.subDiffs.length > 0 ? pd.subDiffs.map(sd => sd.id) : [pd.id]);
+            const match = ids.some(id => {
+              const d = decisions[id];
+              if (filterDecision === 'pending') return !d;
+              return d === filterDecision;
+            });
+            if (!match) return false;
+          }
+          return true;
+        });
+      }, [diffs, filterStatus, filterDecision, decisions]);
+
+      const outputText = useMemo(() => diffs ? generateMigrationText(diffs, decisions, notes, compNotes) : '', [diffs, decisions, notes, compNotes]);
+      const yesCount   = useMemo(() => Object.values(decisions).filter(d => d === 'yes').length, [decisions]);
+
+      const handleCopy = () => {
+        navigator.clipboard.writeText(outputText).then(() => {
+          setCopied(true); setTimeout(() => setCopied(false), 2000);
+        });
+      };
+
+      const handleExportToGoogleDocs = () => setShowGDocsModal(true);
+
+      return (
+        <div className="min-h-screen bg-slate-950 text-slate-100 pb-16">
+
+          {showGDocsModal && (
+            <GoogleDocsModal text={outputText} onClose={() => setShowGDocsModal(false)} />
+          )}
+
+          {noteModal && (
+            <NoteModal
+              groupId={noteModal.groupId}
+              compName={noteModal.compName}
+              note={compNotes[noteModal.groupId] || ''}
+              onSave={handleSetCompNote}
+              onClose={() => setNoteModal(null)}
+            />
+          )}
+
+          {/* ── Sticky Header ── */}
+          <header className="sticky top-0 z-20 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-md">
+            <div className="max-w-5xl mx-auto px-6 py-3.5 flex items-center justify-between">
+              <div>
+                <h1 className="text-base font-bold text-white tracking-tight">PAGEs Blueprint 遷移比對工具</h1>
+                <p className="text-[11px] text-slate-500 leading-none mt-0.5">Blueprint Migration Diff Tool · 舊版本 → 新版本</p>
+              </div>
+              {diffs !== null && totalItems > 0 && (
+                <div className="flex items-center gap-3 text-xs text-slate-400">
+                  <div className="w-28 h-1.5 bg-slate-700 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-blue-500 to-cyan-400 rounded-full transition-all duration-300"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                  <span>{decidedItems}/{totalItems}</span>
+                  <span className={`font-bold ${progressPct === 100 ? 'text-emerald-400' : 'text-blue-400'}`}>{progressPct}%</span>
+                </div>
+              )}
+            </div>
+          </header>
+
+          <main className="max-w-5xl mx-auto px-6 py-6 space-y-5">
+
+            {/* ── Upload Section ── */}
+            <section className="grid grid-cols-2 gap-5 bg-slate-900/60 border border-slate-700/40 rounded-2xl p-5">
+              <UploadZone side="old" file={fileOld} loading={loadingOld} error={errorOld} onFile={f => handleFile('old', f)} />
+              <UploadZone side="new" file={fileNew} loading={loadingNew} error={errorNew} onFile={f => handleFile('new', f)} />
+            </section>
+
+            {/* ── Compare CTA ── */}
+            <div className="flex justify-center">
+              <button
+                onClick={handleCompare}
+                disabled={!fileOld || !fileNew}
+                className={`flex items-center gap-2 px-8 py-3 rounded-xl text-sm font-bold transition-all duration-200 ${
+                  fileOld && fileNew
+                    ? 'bg-blue-600 hover:bg-blue-500 text-white shadow-lg shadow-blue-950/60 active:scale-95'
+                    : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                }`}
+              >
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"/>
+                </svg>
+                開始比對
+              </button>
+            </div>
+
+            {/* ── No difference ── */}
+            {diffs !== null && diffs.length === 0 && (
+              <div className="text-center py-20">
+                <div className="text-5xl mb-3">🎉</div>
+                <div className="text-lg font-semibold text-slate-300">兩個版本完全相同</div>
+                <div className="text-sm text-slate-500 mt-1">未發現任何差異</div>
+              </div>
+            )}
+
+            {/* ── Diff Results ── */}
+            {diffs !== null && diffs.length > 0 && (
+              <div className="space-y-4">
+
+                {/* Stats Bar */}
+                <div className="bg-slate-900/60 border border-slate-700/40 rounded-2xl px-5 py-4 flex items-center gap-4 flex-wrap">
+                  {Object.entries(STATUS).map(([key, s]) =>
+                    statusCounts[key] ? (
+                      <div key={key} className={`flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-full border ${s.badge}`}>
+                        <span className={`w-2 h-2 rounded-full ${s.dot}`}/>
+                        <span>{s.labelZh}</span>
+                        <span className="font-bold">{statusCounts[key]}</span>
+                      </div>
+                    ) : null
+                  )}
+                  <div className="ml-auto text-xs text-slate-400 flex items-center gap-1.5">
+                    <span>共</span>
+                    <span className="font-bold text-slate-200 text-sm">{diffs.length}</span>
+                    <span>個元件差異</span>
+                  </div>
+                </div>
+
+                {/* Filter Row */}
+                <div className="flex gap-2 flex-wrap items-center">
+                  <span className="text-xs text-slate-500 font-medium">狀態：</span>
+                  {['all', 'New', 'Missing', 'Changed'].map(s => (
+                    <button key={s} onClick={() => setFilterStatus(s)}
+                      className={`text-xs px-3 py-1 rounded-full border transition-all ${filterStatus === s ? 'bg-blue-600 border-blue-500 text-white' : 'bg-slate-800/60 border-slate-700 text-slate-400 hover:border-slate-500'}`}
+                    >
+                      {s === 'all' ? '全部' : `${STATUS[s]?.labelZh}${statusCounts[s] ? ` (${statusCounts[s]})` : ''}`}
+                    </button>
+                  ))}
+                  <span className="text-slate-700 mx-1">|</span>
+                  <span className="text-xs text-slate-500 font-medium">決策：</span>
+                  {[{key:'all',label:'全部'},{key:'pending',label:'待處理'},{key:'yes',label:'選是'},{key:'no',label:'選否'}].map(({ key, label }) => (
+                    <button key={key} onClick={() => setFilterDecision(key)}
+                      className={`text-xs px-3 py-1 rounded-full border transition-all ${filterDecision === key ? 'bg-slate-600 border-slate-400 text-white' : 'bg-slate-800/60 border-slate-700 text-slate-400 hover:border-slate-500'}`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Diff List */}
+                {filteredDiffs.length === 0 ? (
+                  <div className="text-center py-12 text-slate-500 text-sm">沒有符合條件的項目</div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {filteredDiffs.map(group => (
+                      <DiffGroupCard key={group.id} group={group} decisions={decisions} onDecide={handleDecide} onDecideAll={handleDecideAll} notes={notes} onSetNote={handleSetNote} compNote={compNotes[group.id]} onOpenNoteModal={handleOpenNoteModal} />
+                    ))}
+                  </div>
+                )}
+
+                {/* Export Panel */}
+                <div className={`border rounded-2xl p-5 transition-all duration-300 ${yesCount > 0 ? 'border-emerald-700/40 bg-emerald-950/20' : 'border-slate-700/40 bg-slate-900/30'}`}>
+                  <div className="flex items-start justify-between gap-4 mb-3 flex-wrap">
+                    <div>
+                      <h3 className={`font-bold text-sm ${yesCount > 0 ? 'text-emerald-400' : 'text-slate-400'}`}>遷移清單 Migration List</h3>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        {yesCount > 0 ? `已選 ${yesCount} 個遷移項目` : '尚未選擇任何遷移項目 — 點擊各差異點的「是」按鈕以加入'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        onClick={handleExportToGoogleDocs}
+                        disabled={yesCount === 0}
+                        className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition-all duration-200 ${
+                          yesCount > 0 ? 'bg-blue-700 border-blue-600 text-white hover:bg-blue-600 active:scale-95'
+                          : 'bg-slate-800 border-slate-700 text-slate-600 cursor-not-allowed'
+                        }`}
+                      >
+                        <svg className="w-4 h-4" viewBox="0 0 24 24" fill="currentColor">
+                          <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8l-6-6zm-1 1.5L18.5 9H13V3.5zM6 20V4h5v7h7v9H6z"/>
+                        </svg>
+                        匯出到 Google Docs
+                      </button>
+                      <button
+                        onClick={handleCopy}
+                        disabled={yesCount === 0}
+                        className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition-all duration-200 ${
+                          copied ? 'bg-emerald-600 border-emerald-500 text-white'
+                          : yesCount > 0 ? 'bg-slate-700 border-slate-600 text-slate-200 hover:bg-slate-600 active:scale-95'
+                          : 'bg-slate-800 border-slate-700 text-slate-600 cursor-not-allowed'
+                        }`}
+                      >
+                        {copied
+                          ? <><svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5"><path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7"/></svg>已複製！</>
+                          : <><svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"/></svg>複製到剪貼簿</>
+                        }
+                      </button>
+                    </div>
+                  </div>
+                  <pre className={`rounded-xl border p-4 text-xs font-mono whitespace-pre-wrap overflow-auto max-h-64 leading-relaxed ${yesCount > 0 ? 'bg-slate-950 border-slate-700 text-slate-300' : 'bg-slate-900 border-slate-800 text-slate-600'}`}>
+                    {outputText || '（此處將顯示選擇「是」的遷移項目）'}
+                  </pre>
+                </div>
+
+              </div>
+            )}
+          </main>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
